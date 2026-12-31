@@ -1,0 +1,69 @@
+# Ready-to-use model configurations for llm-eval-harness.
+# IMPORTANT: Never place raw API keys in this file; reference environment variable names via api_key_env.
+
+models:
+  - model_id: ollama-qwen
+    provider: openai_compat
+    model_name: qwen2.5:14b
+    base_url: http://localhost:11434/v1
+    api_key_env: null
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+    reasoning_cost_per_1m: 0.0
+    reasoning_included_in_output: false
+    max_concurrency: 2
+
+  - model_id: ollama-llama
+    provider: openai_compat
+    model_name: llama3.1:8b
+    base_url: http://localhost:11434/v1
+    api_key_env: null
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+    reasoning_cost_per_1m: 0.0
+    reasoning_included_in_output: false
+    max_concurrency: 2
+
+  - model_id: purdue-gemma4
+    provider: openai_compat
+    model_name: gemma4:26b-a4b
+    base_url: https://genai.rcac.purdue.edu/api
+    api_key_env: PURDUE_API_KEY
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+    reasoning_cost_per_1m: 0.0
+    reasoning_included_in_output: false
+    max_concurrency: 4
+
+  - model_id: openrouter-deepseek-r1
+    provider: openai_compat
+    model_name: deepseek/deepseek-r1
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    input_cost_per_1m: 0.55
+    output_cost_per_1m: 2.19
+    reasoning_cost_per_1m: 2.19
+    reasoning_included_in_output: true
+    max_concurrency: 4
+
+  - model_id: gemini-neon
+    provider: gemini
+    model_name: gemini-2.5-pro
+    base_url: null
+    api_key_env: GEMINI_API_KEY
+    input_cost_per_1m: 1.25
+    output_cost_per_1m: 10.0
+    reasoning_cost_per_1m: 10.0
+    reasoning_included_in_output: false
+    max_concurrency: 4
+
+  - model_id: gemini-carbon
+    provider: gemini
+    model_name: gemini-2.5-flash
+    base_url: null
+    api_key_env: GEMINI_API_KEY
+    input_cost_per_1m: 0.30
+    output_cost_per_1m: 2.50
+    reasoning_cost_per_1m: 2.50
+    reasoning_included_in_output: false
+    max_concurrency: 8
