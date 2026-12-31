@@ -4,11 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from llm_eval.metrics.bayesian import bayes_at_n, bayes_at_n_from_trials
 from llm_eval.metrics.engine import (
     TrialInput,
     _unpack_trial,
     compute_pareto_frontier,
     compute_suite_metrics,
+)
+from llm_eval.metrics.stability import StabilityMetrics, compute_stability_metrics
+from llm_eval.metrics.stats import (
+    VarianceDecomposition,
+    task_outcomes_from_trials,
+    variance_decomposition,
+    wilson_ci,
 )
 from llm_eval.models import RunSummary, TrackType, redact_secrets
 
@@ -201,6 +209,91 @@ def generate_markdown_report(
                 f"| {_fmt_ms(m['avg_ttft_ms'])} "
                 f"| {_fmt_usd(m['total_usd_cost'])} "
                 f"| {_fmt_usd(m['cost_per_100_runs_usd'])} |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## Statistical, Bayesian & Stability Summary",
+            "",
+            (
+                "| Model | Trials (Pass/Total) | Wilson 95% CI | Bayes@N Mean | "
+                "Bayes@N 95% CrI | Systemic Incompetence (I_sys) | Aleatoric Flip (U_flip) |"
+            ),
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    if not ranked_models:
+        lines.append("| _No models evaluated_ | - | - | - | - | - | - |")
+    else:
+        variance_rows: list[tuple[str, VarianceDecomposition]] = []
+        for model_id in ranked_models:
+            m = effective_by_model[model_id]
+            model_trials = [
+                item for item in trials if _unpack_trial(item)[0].model_id == model_id
+            ]
+            if model_trials:
+                n_trials = len(model_trials)
+                successes = sum(1 for item in model_trials if _unpack_trial(item)[1].passed)
+                w_lo, w_hi = wilson_ci(successes, n_trials)
+                bayes_post = bayes_at_n_from_trials(model_trials, trials_per_task=k)
+                stab = compute_stability_metrics(model_trials)
+                var_dec = variance_decomposition(task_outcomes_from_trials(model_trials))
+            else:
+                n_trials = max(0, summary.task_count * k)
+                successes = min(n_trials, max(0, round(m["pass_at_1"] * n_trials)))
+                w_lo, w_hi = wilson_ci(successes, n_trials)
+                full_passes = min(
+                    summary.task_count,
+                    max(0, round(m["pass_pow_k"] * summary.task_count)),
+                )
+                synth_counts = [k] * full_passes + [0] * max(0, summary.task_count - full_passes)
+                bayes_post = bayes_at_n(synth_counts, k=k)
+                stab = StabilityMetrics(
+                    systemic_incompetence=0.0,
+                    aleatoric_flip_rate=0.0,
+                    n_tasks=summary.task_count,
+                )
+                var_dec = VarianceDecomposition(
+                    data_noise=0.0,
+                    prediction_noise=0.0,
+                    total_variance=0.0,
+                    noise_ratio=0.0,
+                    n_tasks=summary.task_count,
+                )
+            variance_rows.append((model_id, var_dec))
+            lines.append(
+                f"| {sanitize_markdown_cell(model_id)} "
+                f"| {successes}/{n_trials} "
+                f"| [{_fmt_pct(w_lo)}, {_fmt_pct(w_hi)}] "
+                f"| {_fmt_pct(bayes_post.mean)} "
+                f"| [{_fmt_pct(bayes_post.ci_low)}, {_fmt_pct(bayes_post.ci_high)}] "
+                f"| {_fmt_pct(stab.systemic_incompetence)} "
+                f"| {_fmt_pct(stab.aleatoric_flip_rate)} |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## Variance Decomposition (Data vs. Prediction Noise)",
+            "",
+            (
+                "| Model | Data Noise Var_X(E[Y\\|X]) | Prediction Noise E_X[Var(Y\\|X)] | "
+                "Total Variance | Prediction Noise Ratio |"
+            ),
+            "| --- | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    if not ranked_models:
+        lines.append("| _No models evaluated_ | - | - | - | - |")
+    else:
+        for model_id, var_dec in variance_rows:
+            lines.append(
+                f"| {sanitize_markdown_cell(model_id)} "
+                f"| {var_dec.data_noise:.4f} "
+                f"| {var_dec.prediction_noise:.4f} "
+                f"| {var_dec.total_variance:.4f} "
+                f"| {_fmt_pct(var_dec.noise_ratio)} |"
             )
 
     lines.extend(["", "## Per-Track Breakdown", ""])

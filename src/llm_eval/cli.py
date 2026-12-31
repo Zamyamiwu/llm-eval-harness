@@ -6,6 +6,7 @@ import asyncio
 import importlib
 import sys
 from collections.abc import Callable, Sequence
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -17,7 +18,17 @@ from llm_eval.benchmark_loader import load_benchmark_suite
 from llm_eval.dashboard.html_ui import generate_html_dashboard
 from llm_eval.dashboard.report import generate_markdown_report, resolve_effective_metrics
 from llm_eval.interfaces import BaseGrader, BaseProvider, RunnerProtocol
+from llm_eval.metrics.bayesian import (
+    BayesAtNResult,
+    bayes_at_n,
+    bayes_at_n_from_trials,
+    prob_superiority,
+)
 from llm_eval.metrics.engine import compute_pareto_frontier, compute_suite_metrics
+from llm_eval.metrics.stats import (
+    extract_task_cluster_map,
+    paired_cluster_test_from_trials,
+)
 from llm_eval.models import (
     EvalTask,
     GraderType,
@@ -39,6 +50,13 @@ run_app = typer.Typer(name="eval-run", help="Execute an evaluation benchmark sui
 compare_app = typer.Typer(name="eval-compare", help="Compare two evaluation runs.")
 report_app = typer.Typer(name="eval-report", help="Generate a Markdown evaluation report.")
 dashboard_app = typer.Typer(name="eval-dashboard", help="Generate a static HTML dashboard.")
+
+
+class CompareMethod(StrEnum):
+    """Statistical estimation method for eval-compare."""
+
+    CLASSIC = "classic"
+    BAYES = "bayes"
 
 
 def _make_console() -> Console:
@@ -367,6 +385,27 @@ def run_command(
     console.print(table)
 
 
+def _resolve_bayes_posterior_for_run(
+    summary: RunSummary,
+    trials: Sequence[TrialRecord],
+    model_id: str,
+    fallback_metrics: dict[str, float],
+) -> BayesAtNResult:
+    model_trials = [rec for rec in trials if rec.response.model_id == model_id]
+    if model_trials:
+        return bayes_at_n_from_trials(
+            model_trials,
+            trials_per_task=summary.trials_per_task,
+        )
+    k = max(1, summary.trials_per_task)
+    full_passes = min(
+        summary.task_count,
+        max(0, round(fallback_metrics.get("pass_pow_k", 0.0) * summary.task_count)),
+    )
+    synth_counts = [k] * full_passes + [0] * max(0, summary.task_count - full_passes)
+    return bayes_at_n(synth_counts, k=k)
+
+
 @app.command("compare")
 @compare_app.command()
 def compare_command(
@@ -380,6 +419,29 @@ def compare_command(
         bool,
         typer.Option("--strict", help="Exit non-zero on suite_hash or temperature mismatch."),
     ] = False,
+    paired: Annotated[
+        bool,
+        typer.Option(
+            "--paired",
+            help="Compute paired cluster-robust Δ, SE, 95% CI, and two-sided p-value.",
+        ),
+    ] = False,
+    method: Annotated[
+        CompareMethod,
+        typer.Option(
+            "--method",
+            case_sensitive=False,
+            help="Comparison statistical method: classic or bayes.",
+        ),
+    ] = CompareMethod.CLASSIC,
+    suite: Annotated[
+        Path | None,
+        typer.Option(
+            "--suite",
+            "-s",
+            help="Optional benchmark suite path to resolve task pair_id clusters.",
+        ),
+    ] = None,
 ) -> None:
     """Compare two evaluation runs and display Rich metric deltas."""
     console = _make_console()
@@ -524,6 +586,103 @@ def compare_command(
         console.print(
             f"Paired Tasks: +{improved} improved, -{regressed} regressed, {unchanged} unchanged"
         )
+
+    comparable_pairs: list[tuple[str, str, str]] = [
+        (lbl, ka, kb) for lbl, ka, kb in pairs if ka is not None and kb is not None
+    ]
+    if not comparable_pairs and metrics_a and metrics_b:
+        comparable_pairs = [
+            (f"{ma} -> {mb}", ma, mb) for ma in metrics_a for mb in metrics_b
+        ]
+
+    if paired and comparable_pairs:
+        pair_ids: dict[str, str] | None = None
+        if suite is not None:
+            try:
+                loaded_tasks, _ = _load_tasks(suite)
+                pair_ids = extract_task_cluster_map(loaded_tasks)
+            except Exception as exc:
+                console.print(
+                    f"[bold red]Error loading suite:[/bold red] {redact_secrets(str(exc))}"
+                )
+                raise typer.Exit(code=1) from exc
+
+        paired_table = Table(title="Paired Cluster-Robust Comparison (B - A)")
+        paired_table.add_column("Model", style="cyan")
+        paired_table.add_column("Tasks / Clusters", justify="right")
+        paired_table.add_column("Mean Δ (B - A)", justify="right")
+        paired_table.add_column("Cluster SE", justify="right")
+        paired_table.add_column("95% CI", justify="right")
+        paired_table.add_column("t-stat", justify="right")
+        paired_table.add_column("p-value", justify="right")
+
+        for label, key_a, key_b in comparable_pairs:
+            res = paired_cluster_test_from_trials(
+                trials_b,
+                trials_a,
+                model_a=key_b,
+                model_b=key_a,
+                pair_ids=pair_ids,
+            )
+            delta_pp = res.mean_diff * 100.0
+            se_pp = res.se * 100.0
+            ci_lo_pp = res.ci_low * 100.0
+            ci_hi_pp = res.ci_high * 100.0
+            sign = "+" if delta_pp >= 0.0 else ""
+            lo_sign = "+" if ci_lo_pp >= 0.0 else ""
+            hi_sign = "+" if ci_hi_pp >= 0.0 else ""
+            paired_table.add_row(
+                redact_secrets(label),
+                f"{res.n_tasks} / {res.n_clusters}",
+                f"{sign}{delta_pp:.1f}pp",
+                f"{se_pp:.1f}pp",
+                f"[{lo_sign}{ci_lo_pp:.1f}pp, {hi_sign}{ci_hi_pp:.1f}pp]",
+                f"{res.statistic:+.3f}",
+                f"{res.p_value:.4f}",
+            )
+        console.print(paired_table)
+
+    if method == CompareMethod.BAYES and comparable_pairs:
+        bayes_table = Table(title="Bayesian Comparison (Closed-Form Dirichlet-Multinomial Bayes@N)")
+        bayes_table.add_column("Model", style="cyan")
+        bayes_table.add_column("Bayes@N A (95% CrI)", justify="right")
+        bayes_table.add_column("Bayes@N B (95% CrI)", justify="right")
+        bayes_table.add_column("Posterior Δ (B - A)", justify="right")
+        bayes_table.add_column("P(θ_A > θ_B | Data)", justify="right")
+        bayes_table.add_column("P(θ_B > θ_A | Data)", justify="right")
+
+        for label, key_a, key_b in comparable_pairs:
+            post_a = _resolve_bayes_posterior_for_run(
+                summary_a,
+                trials_a,
+                key_a,
+                metrics_a.get(key_a, {}),
+            )
+            post_b = _resolve_bayes_posterior_for_run(
+                summary_b,
+                trials_b,
+                key_b,
+                metrics_b.get(key_b, {}),
+            )
+            p_a_gt_b = prob_superiority(post_a, post_b)
+            p_b_gt_a = 1.0 - p_a_gt_b
+            post_diff_pp = (post_b.mean - post_a.mean) * 100.0
+            diff_sign = "+" if post_diff_pp >= 0.0 else ""
+            bayes_table.add_row(
+                redact_secrets(label),
+                (
+                    f"{post_a.mean * 100.0:.1f}% "
+                    f"[{post_a.ci_low * 100.0:.1f}%, {post_a.ci_high * 100.0:.1f}%]"
+                ),
+                (
+                    f"{post_b.mean * 100.0:.1f}% "
+                    f"[{post_b.ci_low * 100.0:.1f}%, {post_b.ci_high * 100.0:.1f}%]"
+                ),
+                f"{diff_sign}{post_diff_pp:.1f}pp",
+                f"{p_a_gt_b * 100.0:.1f}% ({p_a_gt_b:.4f})",
+                f"{p_b_gt_a * 100.0:.1f}% ({p_b_gt_a:.4f})",
+            )
+        console.print(bayes_table)
 
 
 @app.command("report")
