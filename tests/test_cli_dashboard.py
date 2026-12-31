@@ -345,17 +345,16 @@ def test_cli_runner_eval_run_with_lazy_injected_mocks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    suite_file = tmp_path / "mini_suite.yaml"
-    suite_file.write_text(
-        "- task_id: t_lazy_1\n"
-        "  track: math_stats\n"
-        "  grader: numeric_symbolic\n"
-        "  prompt: 'What is 2+2?'\n"
-        "  expected:\n"
-        "    answer: 4\n"
-        "  reference_solution: '4'\n",
-        encoding="utf-8",
-    )
+    suite_file = tmp_path / "mini_suite.jsonl"
+    task_data = {
+        "task_id": "t_lazy_1",
+        "track": "math_stats",
+        "grader": "numeric_symbolic",
+        "prompt": "What is 2+2?",
+        "expected": {"answer": 4},
+        "reference_solution": "4",
+    }
+    suite_file.write_text(json.dumps(task_data) + "\n", encoding="utf-8")
 
     class _FakeProvider(BaseProvider):
         def __init__(self, mid: str = "mock-lazy") -> None:
@@ -446,6 +445,7 @@ def test_cli_runner_eval_run_with_lazy_injected_mocks(
         lambda judge_provider=None: {"numeric_symbolic": _FakeGrader()}
     )
     run_mod = ModuleType("llm_eval.runner")
+    run_mod.AsyncEvalRunner = _FakeRunner  # type: ignore[attr-defined]
     run_mod.EvalRunner = _FakeRunner  # type: ignore[attr-defined]
 
     db_path = tmp_path / "lazy_run.db"

@@ -3,24 +3,30 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import importlib
-import json
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Annotated, Any, cast
+from typing import Annotated, Any
 
 import typer
-import yaml
 from rich.console import Console
 from rich.table import Table
 
+from llm_eval.benchmark_loader import load_benchmark_suite
 from llm_eval.dashboard.html_ui import generate_html_dashboard
 from llm_eval.dashboard.report import generate_markdown_report, resolve_effective_metrics
 from llm_eval.interfaces import BaseGrader, BaseProvider, RunnerProtocol
 from llm_eval.metrics.engine import compute_pareto_frontier, compute_suite_metrics
-from llm_eval.models import EvalTask, GraderType, RunSummary, TrialRecord, redact_secrets
+from llm_eval.models import (
+    EvalTask,
+    GraderType,
+    ModelResponse,
+    RunSummary,
+    TokenUsage,
+    TrialRecord,
+    redact_secrets,
+)
 from llm_eval.storage.sqlite_store import SQLiteRunStore
 
 app = typer.Typer(
@@ -39,63 +45,101 @@ def _make_console() -> Console:
     return Console(width=144, soft_wrap=True)
 
 
+class _MockProvider(BaseProvider):
+    """Fallback mock provider for zero-config CLI smoke tests."""
+
+    def __init__(self, model_id: str = "mock") -> None:
+        self._model_id = model_id
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        task_id: str,
+        trial_index: int = 0,
+        temperature: float = 0.0,
+        timeout_sec: float = 60.0,
+        stream: bool = True,
+        max_tokens: int | None = None,
+    ) -> ModelResponse:
+        return ModelResponse(
+            task_id=task_id,
+            model_id=self._model_id,
+            trial_index=trial_index,
+            raw_text="mock response",
+            streamed=stream,
+            ttft_ms=5.0,
+            total_latency_ms=10.0,
+            usage=TokenUsage(input_tokens=10, output_tokens=5),
+            estimated_usd_cost=0.0,
+        )
+
+
 def _load_tasks(suite_path: Path) -> tuple[list[EvalTask], str]:
-    """Lazily load benchmark tasks via llm_eval.benchmarks or fallback YAML/JSON file."""
-    try:
-        benchmarks_mod = importlib.import_module("llm_eval.benchmarks")
-    except ModuleNotFoundError:
-        benchmarks_mod = None
-
-    if benchmarks_mod is not None:
-        loader: Callable[[Path], Any] | None = getattr(benchmarks_mod, "load_suite", None)
-        if loader is None:
-            loader = getattr(benchmarks_mod, "load_tasks", None)
-        if loader is not None:
-            loaded = loader(suite_path)
-            if isinstance(loaded, tuple) and len(loaded) == 2:
-                tasks_list = list(cast(Sequence[EvalTask], loaded[0]))
-                return (tasks_list, str(loaded[1]))
-            tasks_list = list(cast(Sequence[EvalTask], loaded))
-            canonical = json.dumps(
-                [t.model_dump(mode="json") for t in tasks_list],
-                sort_keys=True,
-            )
-            digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
-            return (tasks_list, digest)
-
-    if not suite_path.exists():
-        raise FileNotFoundError(f"Benchmark suite path does not exist: {suite_path}")
-
-    raw_data = yaml.safe_load(suite_path.read_text(encoding="utf-8"))
-    raw_items: list[Any]
-    if isinstance(raw_data, dict) and "tasks" in raw_data:
-        raw_items = list(raw_data["tasks"])
-    elif isinstance(raw_data, list):
-        raw_items = raw_data
-    else:
-        raise ValueError(f"Unsupported benchmark suite format in {suite_path}")
-
-    tasks = [EvalTask.model_validate(item) for item in raw_items]
-    canonical = json.dumps([t.model_dump(mode="json") for t in tasks], sort_keys=True)
-    suite_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
-    return (tasks, suite_hash)
+    """Load benchmark tasks from a JSONL file or directory via benchmark_loader."""
+    return load_benchmark_suite(suite_path)
 
 
 def _build_providers(model_ids: Sequence[str]) -> list[BaseProvider]:
     """Lazily instantiate providers from llm_eval.providers."""
     providers_mod = importlib.import_module("llm_eval.providers")
-    for factory_name in ("create_provider", "build_provider", "get_provider"):
-        factory: Callable[[str], BaseProvider] | None = getattr(
-            providers_mod,
-            factory_name,
-            None,
-        )
-        if factory is not None:
-            return [factory(model_id) for model_id in model_ids]
 
-    mock_cls: type[BaseProvider] | None = getattr(providers_mod, "MockProvider", None)
+    loader: Callable[..., dict[str, Any]] | None = getattr(
+        providers_mod,
+        "load_models_config",
+        None,
+    )
+    configs: dict[str, Any] = {}
+    if loader is not None and Path("models.yaml").exists():
+        try:
+            configs = loader("models.yaml")
+        except (OSError, ValueError, TypeError):
+            configs = {}
+
+    factory: Callable[..., BaseProvider] | None = None
+    for factory_name in ("create_provider", "build_provider", "get_provider"):
+        factory = getattr(providers_mod, factory_name, None)
+        if factory is not None:
+            break
+
+    if factory is not None:
+        providers: list[BaseProvider] = []
+        for model_id in model_ids:
+            if model_id in configs:
+                cfg = configs[model_id]
+                try:
+                    providers.append(factory(cfg))
+                except TypeError:
+                    providers.append(factory(model_id))
+            else:
+                try:
+                    providers.append(factory(model_id))
+                except (TypeError, AttributeError):
+                    mock_cls: type[BaseProvider] | None = getattr(
+                        providers_mod,
+                        "MockProvider",
+                        None,
+                    )
+                    if mock_cls is not None and model_id.startswith("mock"):
+                        providers.append(mock_cls())
+                    elif model_id.startswith("mock"):
+                        providers.append(_MockProvider(model_id))
+                    else:
+                        raise ValueError(
+                            f"Model {model_id!r} not found in models configuration."
+                        )
+        return providers
+
+    mock_cls = getattr(providers_mod, "MockProvider", None)
     if mock_cls is not None and all(m.startswith("mock") for m in model_ids):
         return [mock_cls() for _ in model_ids]
+
+    if all(m.startswith("mock") for m in model_ids):
+        return [_MockProvider(m) for m in model_ids]
 
     raise RuntimeError("No compatible provider factory found in llm_eval.providers")
 
@@ -103,7 +147,9 @@ def _build_providers(model_ids: Sequence[str]) -> list[BaseProvider]:
 def _build_graders(providers: Sequence[BaseProvider]) -> dict[GraderType, BaseGrader]:
     """Lazily instantiate graders from llm_eval.graders."""
     graders_mod = importlib.import_module("llm_eval.graders")
-    for factory_name in ("build_default_graders", "create_graders", "get_default_graders"):
+    judge_provider = providers[0] if providers else None
+
+    for factory_name in ("get_default_graders", "build_default_graders", "create_graders"):
         factory: Callable[..., dict[GraderType, BaseGrader]] | None = getattr(
             graders_mod,
             factory_name,
@@ -111,9 +157,30 @@ def _build_graders(providers: Sequence[BaseProvider]) -> dict[GraderType, BaseGr
         )
         if factory is not None:
             try:
-                return factory(judge_provider=providers[0] if providers else None)
+                return factory(judge_provider=judge_provider)
             except TypeError:
                 return factory()
+
+    get_grader_fn: Callable[..., BaseGrader] | None = getattr(
+        graders_mod,
+        "get_grader",
+        None,
+    )
+    if get_grader_fn is not None:
+        canonical_types: list[GraderType] = [
+            "numeric_symbolic",
+            "sandbox_pytest",
+            "json_schema",
+            "abstention_blocked",
+            "llm_judge",
+        ]
+        graders: dict[GraderType, BaseGrader] = {}
+        for gt in canonical_types:
+            try:
+                graders[gt] = get_grader_fn(gt, judge_provider=judge_provider)
+            except TypeError:
+                graders[gt] = get_grader_fn(gt)
+        return graders
 
     raise RuntimeError("No compatible grader factory found in llm_eval.graders")
 
@@ -121,7 +188,7 @@ def _build_graders(providers: Sequence[BaseProvider]) -> dict[GraderType, BaseGr
 def _build_runner() -> RunnerProtocol:
     """Lazily instantiate suite runner from llm_eval.runner."""
     runner_mod = importlib.import_module("llm_eval.runner")
-    for attr_name in ("EvalRunner", "SuiteRunner", "AsyncEvalRunner", "create_runner"):
+    for attr_name in ("AsyncEvalRunner", "EvalRunner", "SuiteRunner", "create_runner"):
         candidate: Callable[[], RunnerProtocol] | None = getattr(runner_mod, attr_name, None)
         if candidate is not None:
             return candidate()
@@ -228,8 +295,8 @@ def _compute_paired_task_deltas(
 def run_command(
     suite: Annotated[
         Path,
-        typer.Option("--suite", "-s", help="Path to benchmark suite YAML/JSON file."),
-    ] = Path("benchmarks/core.yaml"),
+        typer.Option("--suite", "-s", help="Path to benchmark JSONL file or directory."),
+    ] = Path("benchmarks/"),
     model: Annotated[
         list[str] | None,
         typer.Option("--model", "-m", help="Model identifier(s) to evaluate."),

@@ -27,7 +27,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def test_models_yaml_and_env_example_entries() -> None:
     configs = load_models_config(REPO_ROOT / "models.yaml")
-    assert "ollama-qwen" in configs
+    assert "ollama-qwen3b" in configs
+    assert "ollama-qwen7b" in configs
     assert "ollama-llama" in configs
     assert "gemini-neon" in configs
     assert "gemini-carbon" in configs
