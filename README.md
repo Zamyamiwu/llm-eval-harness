@@ -3,7 +3,7 @@
 **High-precision, anti-saturation LLM evaluation framework across mathematical counterexamples, sandboxed systems engineering, long-context policy synthesis, and formal epistemic abstention.**
 
 [![CI](https://github.com/Zamyamiwu/llm-eval-harness/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Zamyamiwu/llm-eval-harness/actions/workflows/ci.yml)
-
+[![Live Dashboard](https://img.shields.io/badge/Live_Dashboard-GitHub_Pages-2ea44f?logo=github)](https://zamyamiwu.github.io/llm-eval-harness/dashboard.html)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-2563eb.svg)](pyproject.toml)
 [![Type Checked: mypy --strict](https://img.shields.io/badge/mypy-strict-059669.svg)](pyproject.toml)
 [![Linter: Ruff](https://img.shields.io/badge/ruff-checked-0f172a.svg)](pyproject.toml)
