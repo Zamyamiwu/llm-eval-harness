@@ -2,16 +2,27 @@
 # IMPORTANT: Never place raw API keys in this file; reference environment variable names via api_key_env.
 
 models:
-  - model_id: ollama-qwen
+  - model_id: ollama-qwen3b
     provider: openai_compat
-    model_name: qwen2.5:14b
+    model_name: qwen2.5:3b
     base_url: http://localhost:11434/v1
     api_key_env: null
     input_cost_per_1m: 0.0
     output_cost_per_1m: 0.0
     reasoning_cost_per_1m: 0.0
     reasoning_included_in_output: false
-    max_concurrency: 2
+    max_concurrency: 1
+
+  - model_id: ollama-qwen7b
+    provider: openai_compat
+    model_name: qwen2.5:7b
+    base_url: http://localhost:11434/v1
+    api_key_env: null
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+    reasoning_cost_per_1m: 0.0
+    reasoning_included_in_output: false
+    max_concurrency: 1
 
   - model_id: ollama-llama
     provider: openai_compat
@@ -22,7 +33,7 @@ models:
     output_cost_per_1m: 0.0
     reasoning_cost_per_1m: 0.0
     reasoning_included_in_output: false
-    max_concurrency: 2
+    max_concurrency: 1
 
   - model_id: purdue-gemma4
     provider: openai_compat
