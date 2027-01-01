@@ -171,6 +171,16 @@ class TrialRecord(BaseModel):
     track: TrackType | None = None
     response: ModelResponse
     grade: GradeResult
+    repair_attempted: bool = False
+    repair_passed: bool | None = None
+    repair_latency_ms: float | None = Field(default=None, ge=0.0)
+    repair_cost_usd: float = Field(default=0.0, ge=0.0)
+    repair_failure_reason: str | None = None
+
+    @field_validator("repair_failure_reason")
+    @classmethod
+    def _scrub_repair_failure_reason(cls, value: str | None) -> str | None:
+        return redact_secrets(value) if value is not None else None
 
     @model_validator(mode="after")
     def _validate_alignment(self) -> TrialRecord:

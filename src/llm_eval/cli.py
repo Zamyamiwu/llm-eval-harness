@@ -203,12 +203,17 @@ def _build_graders(providers: Sequence[BaseProvider]) -> dict[GraderType, BaseGr
     raise RuntimeError("No compatible grader factory found in llm_eval.graders")
 
 
-def _build_runner() -> RunnerProtocol:
+def _build_runner(*, with_repair: bool = False) -> RunnerProtocol:
     """Lazily instantiate suite runner from llm_eval.runner."""
     runner_mod = importlib.import_module("llm_eval.runner")
     for attr_name in ("AsyncEvalRunner", "EvalRunner", "SuiteRunner", "create_runner"):
-        candidate: Callable[[], RunnerProtocol] | None = getattr(runner_mod, attr_name, None)
+        candidate: Callable[..., RunnerProtocol] | None = getattr(runner_mod, attr_name, None)
         if candidate is not None:
+            if with_repair:
+                try:
+                    return candidate(with_repair=True)
+                except TypeError:
+                    return candidate()
             return candidate()
 
     raise RuntimeError("No compatible RunnerProtocol implementation found in llm_eval.runner")
@@ -223,28 +228,55 @@ async def _execute_run_async(
     temperature: float,
     max_concurrency: int,
     output_jsonl: Path | None,
+    with_repair: bool = False,
 ) -> tuple[RunSummary, list[TrialRecord]]:
     tasks, _suite_hash = _load_tasks(suite)
     providers = _build_providers(models)
     graders = _build_graders(providers)
-    runner = _build_runner()
+    runner = _build_runner(with_repair=with_repair)
 
     async with SQLiteRunStore(db) as store:
-        summary = await runner.run_suite(
-            tasks=tasks,
-            providers=providers,
-            graders=graders,
-            store=store,
-            trials_per_task=trials,
-            temperature=temperature,
-            suite_name=suite.stem,
-            max_concurrency=max_concurrency,
-        )
+        if with_repair:
+            try:
+                summary = await runner.run_suite(  # type: ignore[call-arg]
+                    tasks=tasks,
+                    providers=providers,
+                    graders=graders,
+                    store=store,
+                    trials_per_task=trials,
+                    temperature=temperature,
+                    suite_name=suite.stem,
+                    max_concurrency=max_concurrency,
+                    with_repair=True,
+                )
+            except TypeError:
+                summary = await runner.run_suite(
+                    tasks=tasks,
+                    providers=providers,
+                    graders=graders,
+                    store=store,
+                    trials_per_task=trials,
+                    temperature=temperature,
+                    suite_name=suite.stem,
+                    max_concurrency=max_concurrency,
+                )
+        else:
+            summary = await runner.run_suite(
+                tasks=tasks,
+                providers=providers,
+                graders=graders,
+                store=store,
+                trials_per_task=trials,
+                temperature=temperature,
+                suite_name=suite.stem,
+                max_concurrency=max_concurrency,
+            )
         trial_records = await store.get_trials(summary.run_id)
         if trial_records:
             by_model, by_track = compute_suite_metrics(
                 trial_records,
                 trials_per_task=summary.trials_per_task,
+                include_repair=True if with_repair else None,
             )
             merged_by_model = {
                 m: {**by_model.get(m, {}), **summary.metrics_by_model.get(m, {})}
@@ -339,6 +371,13 @@ def run_command(
         Path | None,
         typer.Option("--output-jsonl", help="Optional path to export trial records as JSONL."),
     ] = None,
+    with_repair: Annotated[
+        bool,
+        typer.Option(
+            "--with-repair",
+            help="Enable 1-turn deterministic self-repair on failed trials.",
+        ),
+    ] = False,
 ) -> None:
     """Run a benchmark evaluation suite and persist results to SQLite."""
     console = _make_console()
@@ -353,6 +392,7 @@ def run_command(
                 temperature=temperature,
                 max_concurrency=max_concurrency,
                 output_jsonl=output_jsonl,
+                with_repair=with_repair,
             )
         )
     except Exception as exc:
@@ -361,27 +401,48 @@ def run_command(
 
     effective_by_model, _ = resolve_effective_metrics(summary, trial_records)
     pareto_set = set(compute_pareto_frontier(effective_by_model))
+    show_repair = with_repair or any(
+        "pass_at_1_repair" in m for m in effective_by_model.values()
+    )
 
     table = Table(title=f"Evaluation Run Complete: {redact_secrets(summary.run_id)}")
     table.add_column("Model", style="cyan", no_wrap=True)
     table.add_column("Pareto")
     table.add_column("pass@1", justify="right")
     table.add_column(f"pass^{summary.trials_per_task}", justify="right")
+    if show_repair:
+        table.add_column("pass@1_repair", justify="right")
+        table.add_column("Δ_repair", justify="right")
     table.add_column("Latency p50 (ms)", justify="right")
     table.add_column("Total Cost ($)", justify="right")
     table.add_column("Cost / 100 Runs ($)", justify="right")
 
     for model_id in summary.models:
         m = effective_by_model.get(model_id, {})
-        table.add_row(
+        row_cells: list[str] = [
             redact_secrets(model_id),
             "★" if model_id in pareto_set else "—",
             f"{m.get('pass_at_1', 0.0) * 100.0:.1f}%",
             f"{m.get('pass_pow_k', 0.0) * 100.0:.1f}%",
-            f"{m.get('latency_p50_ms', 0.0):.1f}",
-            f"${m.get('total_usd_cost', 0.0):.4f}",
-            f"${m.get('cost_per_100_runs_usd', 0.0):.4f}",
+        ]
+        if show_repair:
+            p1_rep = m.get("pass_at_1_repair", m.get("pass_at_1", 0.0))
+            d_rep = m.get("delta_repair", p1_rep - m.get("pass_at_1", 0.0))
+            sign = "+" if d_rep >= 0.0 else ""
+            row_cells.extend(
+                [
+                    f"{p1_rep * 100.0:.1f}%",
+                    f"{sign}{d_rep * 100.0:.1f}pp",
+                ]
+            )
+        row_cells.extend(
+            [
+                f"{m.get('latency_p50_ms', 0.0):.1f}",
+                f"${m.get('total_usd_cost', 0.0):.4f}",
+                f"${m.get('cost_per_100_runs_usd', 0.0):.4f}",
+            ]
         )
+        table.add_row(*row_cells)
     console.print(table)
 
 

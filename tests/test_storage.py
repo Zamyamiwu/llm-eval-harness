@@ -208,3 +208,118 @@ async def test_export_jsonl_and_secret_scrubbing_and_sql_injection_safety(
         assert parsed.response.task_id == tricky_task_id
         assert "[REDACTED_API_KEY]" in parsed.response.raw_text
         assert json.loads(lines[0])["run_id"] == "run_sec"
+
+
+@pytest.mark.asyncio
+async def test_legacy_sqlite_schema_auto_migrates_repair_columns(tmp_path: Path) -> None:
+    db_file = tmp_path / "legacy_pre_wave5a.db"
+    with sqlite3.connect(db_file) as raw_conn:
+        raw_conn.execute("PRAGMA journal_mode=WAL;")
+        raw_conn.execute(
+            """
+            CREATE TABLE runs (
+                run_id TEXT PRIMARY KEY,
+                git_commit TEXT NOT NULL,
+                suite_name TEXT NOT NULL,
+                suite_hash TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL,
+                models_json TEXT NOT NULL,
+                task_count INTEGER NOT NULL,
+                trials_per_task INTEGER NOT NULL,
+                temperature REAL NOT NULL,
+                metrics_by_model_json TEXT NOT NULL,
+                metrics_by_track_json TEXT NOT NULL,
+                is_placeholder INTEGER NOT NULL DEFAULT 0
+            );
+            """
+        )
+        raw_conn.execute(
+            """
+            CREATE TABLE trials (
+                run_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                trial_index INTEGER NOT NULL,
+                track TEXT,
+                raw_text TEXT NOT NULL,
+                streamed INTEGER NOT NULL,
+                ttft_ms REAL,
+                total_latency_ms REAL NOT NULL,
+                tokens_per_sec REAL,
+                usage_json TEXT NOT NULL,
+                estimated_usd_cost REAL NOT NULL,
+                error TEXT,
+                timestamp_utc TEXT NOT NULL,
+                passed INTEGER NOT NULL,
+                score REAL NOT NULL,
+                grader_type TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                execution_ms REAL NOT NULL,
+                PRIMARY KEY (run_id, task_id, model_id, trial_index),
+                FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+            );
+            """
+        )
+        raw_conn.execute(
+            """
+            INSERT INTO runs VALUES (
+                'legacy_run', '111222', 'legacy_suite', 'legacy_hash',
+                '2026-01-01T00:00:00+00:00', '["legacy-model"]', 1, 1, 0.0, '{}', '{}', 0
+            );
+            """
+        )
+        raw_conn.execute(
+            """
+            INSERT INTO trials VALUES (
+                'legacy_run', 't_old', 'legacy-model', 0, 'math_stats',
+                '42', 1, 10.0, 50.0, 30.0,
+                '{"cached_input_tokens":0,"input_tokens":10,"output_tokens":5,"reasoning_included_in_output":false,"reasoning_tokens":0}',
+                0.001, NULL, '2026-01-01T00:00:00+00:00',
+                1, 1.0, 'numeric_symbolic', 'Matched', 1.0
+            );
+            """
+        )
+        raw_conn.commit()
+
+    async with SQLiteRunStore(db_file) as store:
+        pragmas = await store.get_pragmas()
+        assert pragmas["journal_mode"] == "wal"
+        assert pragmas["busy_timeout"] == 5000
+
+        legacy_trials = await store.get_trials("legacy_run")
+        assert len(legacy_trials) == 1
+        old_rec = legacy_trials[0]
+        assert old_rec.repair_attempted is False
+        assert old_rec.repair_passed is None
+        assert old_rec.repair_latency_ms is None
+        assert old_rec.repair_cost_usd == 0.0
+        assert old_rec.repair_failure_reason is None
+
+        # Save a new repaired trial into the migrated DB and verify secret scrubbing
+        resp, grade = _make_trial_pair(
+            task_id="t_repaired",
+            model_id="legacy-model",
+            passed=False,
+            score=0.0,
+            reason="Initial mismatch",
+        )
+        await store.save_trial(
+            "legacy_run",
+            resp,
+            grade,
+            repair_attempted=True,
+            repair_passed=False,
+            repair_latency_ms=88.5,
+            repair_cost_usd=0.0025,
+            repair_failure_reason="Still failed with Bearer super_secret_repair_token_999",
+        )
+        updated_trials = await store.get_trials("legacy_run")
+        assert len(updated_trials) == 2
+        rep_rec = next(t for t in updated_trials if t.response.task_id == "t_repaired")
+        assert rep_rec.repair_attempted is True
+        assert rep_rec.repair_passed is False
+        assert rep_rec.repair_latency_ms == pytest.approx(88.5)
+        assert rep_rec.repair_cost_usd == pytest.approx(0.0025)
+        assert rep_rec.repair_failure_reason is not None
+        assert "super_secret_repair_token_999" not in rep_rec.repair_failure_reason
+        assert "[REDACTED]" in rep_rec.repair_failure_reason

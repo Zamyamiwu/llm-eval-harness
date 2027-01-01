@@ -14,6 +14,7 @@ from llm_eval.metrics.engine import (
     compute_metrics_by_track,
     compute_model_metrics,
     compute_pareto_frontier,
+    compute_repair_metrics,
     compute_suite_metrics,
 )
 from llm_eval.metrics.stability import (
@@ -50,6 +51,7 @@ __all__ = [
     "compute_metrics_by_track",
     "compute_model_metrics",
     "compute_pareto_frontier",
+    "compute_repair_metrics",
     "compute_stability_metrics",
     "compute_suite_metrics",
     "extract_task_cluster_map",

@@ -40,6 +40,12 @@ class InMemoryRunStore:
         run_id: str,
         response: ModelResponse,
         grade: GradeResult,
+        *,
+        repair_attempted: bool = False,
+        repair_passed: bool | None = None,
+        repair_latency_ms: float | None = None,
+        repair_cost_usd: float = 0.0,
+        repair_failure_reason: str | None = None,
     ) -> None:
         self.trials.append(
             TrialRecord(
@@ -47,6 +53,11 @@ class InMemoryRunStore:
                 track=grade.track,
                 response=response,
                 grade=grade,
+                repair_attempted=repair_attempted,
+                repair_passed=repair_passed,
+                repair_latency_ms=repair_latency_ms,
+                repair_cost_usd=repair_cost_usd,
+                repair_failure_reason=repair_failure_reason,
             )
         )
 
@@ -407,3 +418,83 @@ def test_suite_hash_is_order_independent() -> None:
         reference_solution="abstain",
     )
     assert compute_suite_hash([t1, t2]) == compute_suite_hash([t2, t1])
+
+
+def test_build_repair_prompt_never_leaks_ground_truth_or_secrets() -> None:
+    from llm_eval.runner import build_repair_prompt
+
+    secret_math = "987654321/1234567"
+    math_task = EvalTask(
+        task_id="m_leak",
+        track="math_stats",
+        grader="numeric_symbolic",
+        prompt="Compute the exact fraction.",
+        expected={"answer": secret_math, "rel_tol": 1e-9},
+        reference_solution=f"Derivation yields \\boxed{{{secret_math}}}",
+    )
+    math_resp = ModelResponse(
+        task_id="m_leak",
+        model_id="m",
+        trial_index=0,
+        raw_text="I got 1/2 using key sk-proj-SECRETKEY1234567890ABCDEF",
+        total_latency_ms=10.0,
+        usage=TokenUsage(input_tokens=5, output_tokens=5),
+        estimated_usd_cost=0.001,
+    )
+    math_grade = GradeResult(
+        task_id="m_leak",
+        model_id="m",
+        trial_index=0,
+        track="math_stats",
+        passed=False,
+        score=0.0,
+        grader_type="numeric_symbolic",
+        reason=f"Value mismatch: got 0.5, expected {secret_math} (rel_tol=1e-09)",
+        execution_ms=1.0,
+    )
+    prompt_out = build_repair_prompt(
+        task=math_task,
+        previous_response=math_resp,
+        initial_grade=math_grade,
+    )
+    assert "numeric_mismatch" in prompt_out
+    assert secret_math not in prompt_out
+    assert "SECRETKEY1234567890ABCDEF" not in prompt_out
+
+    hidden_test_token = "HIDDEN_SENTINEL_ASSERTION_VALUE_424242"
+    code_task = EvalTask(
+        task_id="c_leak",
+        track="systems_code",
+        grader="sandbox_pytest",
+        prompt="Implement solve(x).",
+        expected={"test_code": f"def test_hidden():\n    assert solve(1) == '{hidden_test_token}'\n"},
+        reference_solution=f"def solve(x):\n    return '{hidden_test_token}'\n",
+    )
+    code_resp = ModelResponse(
+        task_id="c_leak",
+        model_id="m",
+        trial_index=0,
+        raw_text="def solve(x):\n    return 'wrong'\n",
+        total_latency_ms=10.0,
+        usage=TokenUsage(input_tokens=5, output_tokens=5),
+        estimated_usd_cost=0.001,
+    )
+    code_grade = GradeResult(
+        task_id="c_leak",
+        model_id="m",
+        trial_index=0,
+        track="systems_code",
+        passed=False,
+        score=0.0,
+        grader_type="sandbox_pytest",
+        reason=f"Pytest failed (exit_code=1): AssertionError: assert 'wrong' == '{hidden_test_token}'",
+        execution_ms=15.0,
+    )
+    code_prompt = build_repair_prompt(
+        task=code_task,
+        previous_response=code_resp,
+        initial_grade=code_grade,
+    )
+    assert "assertion_or_test_error" in code_prompt
+    assert "AssertionError" in code_prompt
+    assert hidden_test_token not in code_prompt

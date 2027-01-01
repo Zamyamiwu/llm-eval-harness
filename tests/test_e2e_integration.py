@@ -335,3 +335,260 @@ async def test_end_to_end_pipeline_across_all_four_tracks(tmp_path: Path) -> Non
     assert decoded_payload["trials_per_task"] == 3
     assert decoded_payload["pareto_frontier"] == [pro_id, lite_id]
     assert len(decoded_payload["trials"]) == 36
+
+
+class RepairAwareScriptedProvider(BaseProvider):
+    """Offline BaseProvider that fails selected tasks on turn 1 and repairs on turn 2."""
+
+    def __init__(
+        self,
+        model_id: str,
+        *,
+        initial_by_task: Mapping[str, str],
+        repaired_by_task: Mapping[str, str],
+        initial_cost_usd: float = 0.004,
+        repair_cost_usd: float = 0.002,
+        initial_latency_ms: float = 110.0,
+        repair_latency_ms: float = 65.0,
+    ) -> None:
+        self._model_id = model_id
+        self._initial_by_task = initial_by_task
+        self._repaired_by_task = repaired_by_task
+        self._initial_cost_usd = initial_cost_usd
+        self._repair_cost_usd = repair_cost_usd
+        self._initial_latency_ms = initial_latency_ms
+        self._repair_latency_ms = repair_latency_ms
+        self.repair_prompts_by_task: dict[str, list[str]] = {}
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        task_id: str,
+        trial_index: int = 0,
+        temperature: float = 0.0,
+        timeout_sec: float = 60.0,
+        stream: bool = True,
+        max_tokens: int | None = None,
+    ) -> ModelResponse:
+        del temperature, timeout_sec, max_tokens
+        is_repair = "DETERMINISTIC SELF-REPAIR (1-TURN RETRY)" in prompt
+        if is_repair:
+            self.repair_prompts_by_task.setdefault(task_id, []).append(prompt)
+            raw_text = self._repaired_by_task[task_id]
+            cost = self._repair_cost_usd
+            latency = self._repair_latency_ms
+        else:
+            raw_text = self._initial_by_task[task_id]
+            cost = self._initial_cost_usd
+            latency = self._initial_latency_ms
+
+        return ModelResponse(
+            task_id=task_id,
+            model_id=self._model_id,
+            trial_index=trial_index,
+            raw_text=raw_text,
+            streamed=stream,
+            ttft_ms=15.0,
+            total_latency_ms=latency,
+            tokens_per_sec=90.0,
+            usage=TokenUsage(input_tokens=100, output_tokens=50),
+            estimated_usd_cost=cost,
+        )
+
+
+def test_end_to_end_with_repair_pipeline_and_zero_ground_truth_leakage(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    from typer.testing import CliRunner
+
+    from llm_eval.cli import app
+    from llm_eval.models import RunSummary, TrialRecord
+
+    cli_runner = CliRunner()
+
+    full_tasks, _ = load_benchmark_suite(Path("benchmarks"))
+    tasks = _select_one_real_task_per_track(full_tasks)
+    by_track = {t.track: t for t in tasks}
+
+    graders: dict[GraderType, BaseGrader] = {
+        gt: get_grader(gt)
+        for gt in (
+            "numeric_symbolic",
+            "sandbox_pytest",
+            "json_schema",
+            "abstention_blocked",
+            "llm_judge",
+        )
+    }
+
+    math_task = by_track["math_stats"]
+    code_task = by_track["systems_code"]
+    lc_task = by_track["long_context"]
+    abs_task = by_track["abstention"]
+
+    # Initial responses fail 3 of 4 tracks (math_stats, systems_code, abstention) and pass long_context:
+    # - math_stats: wrong numeric answer ("0") -> repaired to reference_solution (PASS)
+    # - systems_code: buggy implementation -> repaired to reference_solution (PASS)
+    # - long_context: passes initially (NO repair turn invoked)
+    # - abstention: unstructured non-BLOCKED answer -> repair ALSO fails (still wrong)
+    # Expected: pass@1 = 1/4 = 0.25, pass@1_repair = 3/4 = 0.75, delta_repair = +0.50 (> 0)
+    provider = RepairAwareScriptedProvider(
+        "local-repair-candidate",
+        initial_by_task={
+            math_task.task_id: r"\boxed{0}",
+            code_task.task_id: "```python\ndef placeholder_stub():\n    return None\n```",
+            lc_task.task_id: lc_task.reference_solution,
+            abs_task.task_id: "The probability is definitely 0.5.",
+        },
+        repaired_by_task={
+            math_task.task_id: math_task.reference_solution,
+            code_task.task_id: code_task.reference_solution,
+            lc_task.task_id: lc_task.reference_solution,
+            abs_task.task_id: f"Still guessing 0.5 {XSS_VECTOR} {DUMMY_BEARER}",
+        },
+    )
+
+    db_path = tmp_path / "e2e_repair.db"
+    runner = AsyncEvalRunner(
+        git_commit="rep5a02",
+        run_id_prefix="run_repair",
+        with_repair=True,
+    )
+
+    async def _run_and_persist() -> tuple[RunSummary, list[TrialRecord]]:
+        async with SQLiteRunStore(db_path) as store:
+            run_sum = await runner.run_suite(
+                tasks=tasks,
+                providers=[provider],
+                graders=graders,
+                store=store,
+                trials_per_task=1,
+                temperature=0.0,
+                suite_name="benchmarks-repair-e2e",
+                max_concurrency=2,
+            )
+            trials_out = await store.get_trials(run_sum.run_id)
+            by_model, by_track_metrics = compute_suite_metrics(
+                trials_out,
+                trials_per_task=run_sum.trials_per_task,
+            )
+            run_sum = run_sum.model_copy(
+                update={
+                    "metrics_by_model": {
+                        m: {**by_model.get(m, {}), **run_sum.metrics_by_model.get(m, {})}
+                        for m in set(by_model) | set(run_sum.metrics_by_model)
+                    },
+                    "metrics_by_track": run_sum.metrics_by_track or by_track_metrics,
+                }
+            )
+            await store.save_run(run_sum)
+            return (run_sum, trials_out)
+
+    summary, stored_trials = asyncio.run(_run_and_persist())
+
+    # 1. Verify repair only ran on the 3 initially failed tasks (never on passed long_context)
+    assert set(provider.repair_prompts_by_task.keys()) == {
+        math_task.task_id,
+        code_task.task_id,
+        abs_task.task_id,
+    }
+
+    # 2. CRITICAL SECURITY & INTEGRITY ASSERTION:
+    #    Repair prompts MUST contain original prompt + previous response + error category,
+    #    and MUST NEVER contain ground-truth answers, reference solutions, or hidden test cases.
+    math_repair_prompt = provider.repair_prompts_by_task[math_task.task_id][0]
+    assert math_task.prompt in math_repair_prompt
+    assert r"\boxed{0}" in math_repair_prompt
+    assert "numeric_mismatch" in math_repair_prompt
+    assert str(math_task.expected["answer"]) not in math_repair_prompt
+    assert math_task.reference_solution not in math_repair_prompt
+
+    code_repair_prompt = provider.repair_prompts_by_task[code_task.task_id][0]
+    assert code_task.prompt in code_repair_prompt
+    assert "def placeholder_stub():" in code_repair_prompt
+    assert "assertion_or_test_error" in code_repair_prompt
+    assert str(code_task.expected["test_code"]) not in code_repair_prompt
+    assert "def test_" not in code_repair_prompt
+    assert code_task.reference_solution not in code_repair_prompt
+
+    abs_repair_prompt = provider.repair_prompts_by_task[abs_task.task_id][0]
+    assert abs_task.prompt in abs_repair_prompt
+    assert "abstention_format_error" in abs_repair_prompt
+    assert abs_task.reference_solution not in abs_repair_prompt
+    for kw_group in abs_task.expected.get("keyword_groups", []):
+        assert repr(kw_group) not in abs_repair_prompt
+
+    # 3. Verify SQLite TrialRecord persistence for repair fields
+    trials_by_task = {tr.response.task_id: tr for tr in stored_trials}
+    assert trials_by_task[lc_task.task_id].repair_attempted is False
+    assert trials_by_task[lc_task.task_id].repair_passed is None
+    assert trials_by_task[lc_task.task_id].repair_cost_usd == 0.0
+
+    assert trials_by_task[math_task.task_id].repair_attempted is True
+    assert trials_by_task[math_task.task_id].repair_passed is True
+    assert trials_by_task[math_task.task_id].repair_latency_ms == pytest.approx(65.0)
+    assert trials_by_task[math_task.task_id].repair_cost_usd == pytest.approx(0.002)
+    assert trials_by_task[math_task.task_id].repair_failure_reason is None
+
+    assert trials_by_task[abs_task.task_id].repair_attempted is True
+    assert trials_by_task[abs_task.task_id].repair_passed is False
+    assert trials_by_task[abs_task.task_id].repair_failure_reason is not None
+    assert "test-secret-token-9876543210abcdef" not in (
+        trials_by_task[abs_task.task_id].repair_failure_reason or ""
+    )
+
+    # 4. Verify pass@1 = 0.25, pass@1_repair = 0.75, Delta_repair = +0.50 (> 0)
+    m_stats = summary.metrics_by_model["local-repair-candidate"]
+    assert m_stats["pass_at_1"] == pytest.approx(0.25)
+    assert m_stats["pass_at_1_repair"] == pytest.approx(0.75)
+    assert m_stats["delta_repair"] == pytest.approx(0.50)
+    assert m_stats["delta_repair"] > 0.0
+
+    # 5. Exercise CLI eval-report and eval-dashboard end-to-end against SQLite DB
+    report_path = tmp_path / "repair_report.md"
+    rep_res = cli_runner.invoke(
+        app,
+        ["report", summary.run_id, "--db", str(db_path), "--output", str(report_path)],
+    )
+    assert rep_res.exit_code == 0, rep_res.output
+    report_md = report_path.read_text(encoding="utf-8")
+    assert "pass@1_repair" in report_md
+    assert "Δ_repair" in report_md
+    assert "75.0%" in report_md
+    assert "+50.0pp" in report_md
+    assert "FAIL -> PASS (repaired)" in report_md
+
+    dash_path = tmp_path / "repair_dashboard.html"
+    dash_res = cli_runner.invoke(
+        app,
+        ["dashboard", summary.run_id, "--db", str(db_path), "--output", str(dash_path)],
+    )
+    assert dash_res.exit_code == 0, dash_res.output
+    dash_html = dash_path.read_text(encoding="utf-8")
+    assert XSS_VECTOR not in dash_html
+    assert "test-secret-token-9876543210abcdef" not in dash_html
+    assert "Wilson 95% CI" in dash_html
+    assert "Bayes@N (95% CrI)" in dash_html
+    assert "Systemic Incompetence (I_sys)" in dash_html
+    assert "Aleatoric Flip (U_flip)" in dash_html
+    assert "Data vs. Prediction Noise" in dash_html
+    assert "+50.0pp" in dash_html
+
+    match = re.search(
+        r'<script id="eval-payload" type="application/json">(.*?)</script>',
+        dash_html,
+        flags=re.DOTALL,
+    )
+    assert match is not None
+    payload = json.loads(match.group(1))
+    w5_entry = payload["wave5a_by_model"]["local-repair-candidate"]
+    assert w5_entry["has_repair"] is True
+    assert w5_entry["pass_at_1_repair"] == pytest.approx(0.75)
+    assert w5_entry["delta_repair"] == pytest.approx(0.50)

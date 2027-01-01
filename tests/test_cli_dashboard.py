@@ -44,6 +44,11 @@ def _make_trial(
     raw_text: str = "ok",
     reason: str = "matched",
     error: str | None = None,
+    repair_attempted: bool = False,
+    repair_passed: bool | None = None,
+    repair_latency_ms: float | None = None,
+    repair_cost_usd: float = 0.0,
+    repair_failure_reason: str | None = None,
 ) -> TrialRecord:
     resp = ModelResponse(
         task_id=task_id,
@@ -69,7 +74,17 @@ def _make_trial(
         reason=reason,
         execution_ms=2.0,
     )
-    return TrialRecord(run_id=run_id, track=track, response=resp, grade=grade)
+    return TrialRecord(
+        run_id=run_id,
+        track=track,
+        response=resp,
+        grade=grade,
+        repair_attempted=repair_attempted,
+        repair_passed=repair_passed,
+        repair_latency_ms=repair_latency_ms,
+        repair_cost_usd=repair_cost_usd,
+        repair_failure_reason=repair_failure_reason,
+    )
 
 
 def test_html_dashboard_escapes_xss_payload() -> None:
@@ -474,3 +489,214 @@ def test_cli_runner_eval_run_with_lazy_injected_mocks(
     assert "run_mock_1" in res.output
     assert jsonl_out.exists()
     assert len(jsonl_out.read_text(encoding="utf-8").strip().splitlines()) == 2
+
+
+def test_html_dashboard_renders_wave5a_metrics_and_escapes_repair_xss() -> None:
+    local_model = "ollama/qwen2.5-coder:7b"
+    api_model = f"custom-api/model-{XSS_PAYLOAD}"
+    trials = [
+        # local_model: task_1 passes 2/2, task_2 fails trial 0 (repaired!) & fails trial 1 (repair fails)
+        _make_trial(
+            run_id="run_w5a_dash",
+            task_id="task_1",
+            model_id=local_model,
+            trial_index=0,
+            passed=True,
+            raw_text="10",
+        ),
+        _make_trial(
+            run_id="run_w5a_dash",
+            task_id="task_1",
+            model_id=local_model,
+            trial_index=1,
+            passed=True,
+            raw_text="10",
+        ),
+        _make_trial(
+            run_id="run_w5a_dash",
+            task_id="task_2",
+            model_id=local_model,
+            trial_index=0,
+            passed=False,
+            raw_text="11",
+            repair_attempted=True,
+            repair_passed=True,
+            repair_latency_ms=42.0,
+            repair_cost_usd=0.002,
+        ),
+        _make_trial(
+            run_id="run_w5a_dash",
+            task_id="task_2",
+            model_id=local_model,
+            trial_index=1,
+            passed=False,
+            raw_text="12",
+            repair_attempted=True,
+            repair_passed=False,
+            repair_latency_ms=48.0,
+            repair_cost_usd=0.002,
+            repair_failure_reason=f"Repair fail: {XSS_PAYLOAD}",
+        ),
+        # api_model: fails both tasks across k=2
+        _make_trial(
+            run_id="run_w5a_dash",
+            task_id="task_1",
+            model_id=api_model,
+            trial_index=0,
+            passed=False,
+            raw_text="bad_a",
+            repair_attempted=True,
+            repair_passed=False,
+            repair_latency_ms=55.0,
+            repair_cost_usd=0.005,
+            repair_failure_reason=f"Unsafe tag {XSS_PAYLOAD}",
+        ),
+        _make_trial(
+            run_id="run_w5a_dash",
+            task_id="task_1",
+            model_id=api_model,
+            trial_index=1,
+            passed=False,
+            raw_text="bad_b",
+            repair_attempted=True,
+            repair_passed=False,
+            repair_latency_ms=55.0,
+            repair_cost_usd=0.005,
+            repair_failure_reason="Still wrong",
+        ),
+    ]
+    summary = RunSummary(
+        run_id="run_w5a_dash",
+        git_commit="c0ffee1",
+        suite_name="wave5a-agnostic",
+        suite_hash="hash_w5a_dash",
+        models=[local_model, api_model],
+        task_count=2,
+        trials_per_task=2,
+        temperature=0.7,
+        metrics_by_model={},
+    )
+
+    html_doc = generate_html_dashboard(summary, trials)
+
+    # Wave 5A section and metrics must render cleanly for arbitrary provider/model IDs
+    assert 'id="wave5a-section"' in html_doc
+    assert "Statistical, Bayesian, Stability &amp; Noise Analysis" in html_doc
+    assert "Wilson 95% CI" in html_doc
+    assert "Bayes@N (95% CrI)" in html_doc
+    assert "Systemic Incompetence (I_sys)" in html_doc
+    assert "Aleatoric Flip (U_flip)" in html_doc
+    assert "Data vs. Prediction Noise" in html_doc
+    assert "pass@1_repair (&Delta;_repair)" in html_doc
+    assert 'id="btn-metric-repair"' in html_doc
+    assert "ollama/qwen2.5-coder:7b" in html_doc
+    # local_model: initial pass@1 = 0.5, pass@1_repair = (1.0 + 0.5)/2 = 0.75 -> +25.0pp
+    assert "75.0%" in html_doc
+    assert "+25.0pp" in html_doc
+
+    # Strict XSS defense across HTML body and embedded JSON script
+    assert XSS_PAYLOAD not in html_doc
+    assert "</script><img" not in html_doc
+    assert "<img src=x" not in html_doc
+    assert "&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;" in html_doc
+
+    match = re.search(
+        r'<script id="eval-payload" type="application/json">(.*?)</script>',
+        html_doc,
+        flags=re.DOTALL,
+    )
+    assert match is not None
+    raw_json = match.group(1)
+    assert "</" not in raw_json
+    decoded = json.loads(raw_json)
+    assert decoded["wave5a_by_model"][local_model]["delta_repair"] == pytest.approx(0.25)
+    assert decoded["wave5a_by_model"][api_model]["systemic_incompetence"] == pytest.approx(1.0)
+
+
+def test_cli_eval_run_with_repair_flag_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suite_file = tmp_path / "repair_cli_suite.jsonl"
+    task_data = {
+        "task_id": "t_cli_rep_1",
+        "track": "math_stats",
+        "grader": "numeric_symbolic",
+        "prompt": "Compute 3 * 9.",
+        "expected": {"answer": 27},
+        "reference_solution": "27",
+    }
+    suite_file.write_text(json.dumps(task_data) + "\n", encoding="utf-8")
+
+    seen_prompts: list[str] = []
+
+    class _RepairableMockProvider(BaseProvider):
+        def __init__(self, mid: str = "mock-repair-cli") -> None:
+            self._mid = mid
+
+        @property
+        def model_id(self) -> str:
+            return self._mid
+
+        async def generate(
+            self,
+            prompt: str,
+            *,
+            task_id: str,
+            trial_index: int = 0,
+            temperature: float = 0.0,
+            timeout_sec: float = 60.0,
+            stream: bool = True,
+            max_tokens: int | None = None,
+        ) -> ModelResponse:
+            del temperature, timeout_sec, max_tokens
+            seen_prompts.append(prompt)
+            ans = "27" if "DETERMINISTIC SELF-REPAIR" in prompt else "0"
+            return ModelResponse(
+                task_id=task_id,
+                model_id=self._mid,
+                trial_index=trial_index,
+                raw_text=ans,
+                streamed=stream,
+                ttft_ms=5.0,
+                total_latency_ms=15.0,
+                usage=TokenUsage(input_tokens=12, output_tokens=4),
+                estimated_usd_cost=0.001,
+            )
+
+    prov_mod = ModuleType("llm_eval.providers")
+    prov_mod.create_provider = lambda mid: _RepairableMockProvider(mid)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "llm_eval.providers", prov_mod)
+
+    db_path = tmp_path / "cli_with_repair.db"
+    jsonl_path = tmp_path / "cli_with_repair.jsonl"
+    res = runner.invoke(
+        app,
+        [
+            "run",
+            "--suite",
+            str(suite_file),
+            "-m",
+            "mock-repair-cli",
+            "--trials",
+            "1",
+            "--temperature",
+            "0.0",
+            "--max-concurrency",
+            "2",
+            "--db",
+            str(db_path),
+            "--output-jsonl",
+            str(jsonl_path),
+            "--with-repair",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "pass@1_repair" in res.output
+    assert "+100.0pp" in res.output
+    assert len(seen_prompts) == 2
+    assert "27" not in seen_prompts[1]  # Ground-truth answer never leaked into repair prompt
+    exported = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines()]
+    assert len(exported) == 1
+    assert exported[0]["repair_attempted"] is True
+    assert exported[0]["repair_passed"] is True

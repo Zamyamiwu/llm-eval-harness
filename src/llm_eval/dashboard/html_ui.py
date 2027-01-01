@@ -7,9 +7,9 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from llm_eval.dashboard.report import resolve_effective_metrics
+from llm_eval.dashboard.report import compute_wave5a_summaries, resolve_effective_metrics
 from llm_eval.metrics.engine import TrialInput, _unpack_trial, compute_pareto_frontier
-from llm_eval.models import RunSummary, TrackType, redact_secrets
+from llm_eval.models import RunSummary, TrackType, TrialRecord, redact_secrets
 
 _TRACK_ORDER: tuple[TrackType, ...] = (
     "math_stats",
@@ -277,23 +277,62 @@ def generate_html_dashboard(
         ),
     )
 
-    unpacked_trials = [_unpack_trial(item) for item in trials]
-    trial_payload = [
-        {
-            "task_id": r.task_id,
-            "model_id": r.model_id,
-            "trial_index": r.trial_index,
-            "track": t or "",
-            "passed": g.passed,
-            "score": g.score,
-            "latency_ms": r.total_latency_ms,
-            "ttft_ms": r.ttft_ms,
-            "cost_usd": r.estimated_usd_cost,
-            "reason": g.reason,
-            "error": r.error,
+    wave5a_by_model = compute_wave5a_summaries(
+        summary,
+        trials,
+        effective_by_model,
+        ranked_models,
+    )
+    has_any_repair = any(w5.has_repair for w5 in wave5a_by_model.values())
+
+    wave5a_payload: dict[str, dict[str, Any]] = {
+        mid: {
+            "trials_passed": w5.trials_passed,
+            "trials_total": w5.trials_total,
+            "wilson_ci": [w5.wilson_low, w5.wilson_high],
+            "bayes_mean": w5.bayes_mean,
+            "bayes_cri": [w5.bayes_low, w5.bayes_high],
+            "systemic_incompetence": w5.systemic_incompetence,
+            "aleatoric_flip_rate": w5.aleatoric_flip_rate,
+            "data_noise": w5.data_noise,
+            "prediction_noise": w5.prediction_noise,
+            "total_variance": w5.total_variance,
+            "noise_ratio": w5.noise_ratio,
+            "has_repair": w5.has_repair,
+            "pass_at_1_repair": w5.pass_at_1_repair,
+            "delta_repair": w5.delta_repair,
         }
-        for r, g, t in unpacked_trials[:500]
-    ]
+        for mid, w5 in wave5a_by_model.items()
+    }
+
+    trial_payload: list[dict[str, Any]] = []
+    for item in trials[:500]:
+        r, g, t = _unpack_trial(item)
+        rep_attempted = item.repair_attempted if isinstance(item, TrialRecord) else False
+        rep_passed = item.repair_passed if isinstance(item, TrialRecord) else None
+        rep_lat = item.repair_latency_ms if isinstance(item, TrialRecord) else None
+        rep_cost = item.repair_cost_usd if isinstance(item, TrialRecord) else 0.0
+        rep_reason = item.repair_failure_reason if isinstance(item, TrialRecord) else None
+        trial_payload.append(
+            {
+                "task_id": r.task_id,
+                "model_id": r.model_id,
+                "trial_index": r.trial_index,
+                "track": t or "",
+                "passed": g.passed,
+                "score": g.score,
+                "latency_ms": r.total_latency_ms,
+                "ttft_ms": r.ttft_ms,
+                "cost_usd": r.estimated_usd_cost,
+                "reason": g.reason,
+                "error": r.error,
+                "repair_attempted": rep_attempted,
+                "repair_passed": rep_passed,
+                "repair_latency_ms": rep_lat,
+                "repair_cost_usd": rep_cost,
+                "repair_failure_reason": rep_reason,
+            }
+        )
 
     dashboard_payload = {
         "run_id": summary.run_id,
@@ -308,6 +347,7 @@ def generate_html_dashboard(
         "pareto_frontier": pareto_list,
         "metrics_by_model": effective_by_model,
         "metrics_by_track": effective_by_track,
+        "wave5a_by_model": wave5a_payload,
         "trials": trial_payload,
     }
     safe_json = serialize_safe_script_json(dashboard_payload)
@@ -327,11 +367,22 @@ def generate_html_dashboard(
     leaderboard_rows: list[str] = []
     for idx, model_id in enumerate(ranked_models, start=1):
         m = effective_by_model[model_id]
+        w5 = wave5a_by_model[model_id]
         badge_html = (
             '<span class="badge badge-pareto">Pareto Optimal</span>'
             if model_id in pareto_set
             else '<span class="badge badge-muted">Dominated</span>'
         )
+        if w5.has_repair and w5.pass_at_1_repair is not None and w5.delta_repair is not None:
+            rep_at1_html = f"{w5.pass_at_1_repair * 100.0:.1f}%"
+            d_pp = w5.delta_repair * 100.0
+            d_sign = "+" if d_pp >= 0.0 else ""
+            d_cls = "badge badge-pareto" if d_pp > 1e-9 else "badge badge-muted"
+            rep_delta_html = f'<span class="{d_cls}">{d_sign}{d_pp:.1f}pp</span>'
+        else:
+            rep_at1_html = "—"
+            rep_delta_html = "—"
+
         leaderboard_rows.append(
             "<tr>"
             f"<td>{idx}</td>"
@@ -339,6 +390,8 @@ def generate_html_dashboard(
             f"<td>{badge_html}</td>"
             f"<td>{m['pass_at_1'] * 100.0:.1f}%</td>"
             f"<td>{m['pass_pow_k'] * 100.0:.1f}%</td>"
+            f"<td>{rep_at1_html}</td>"
+            f"<td>{rep_delta_html}</td>"
             f"<td>{m['latency_p50_ms']:.1f} ms</td>"
             f"<td>{m['latency_p95_ms']:.1f} ms</td>"
             f"<td>{m['avg_ttft_ms']:.1f} ms</td>"
@@ -348,13 +401,72 @@ def generate_html_dashboard(
         )
     if not leaderboard_rows:
         leaderboard_rows.append(
-            '<tr><td colspan="10" class="empty">No models evaluated in this run.</td></tr>'
+            '<tr><td colspan="12" class="empty">No models evaluated in this run.</td></tr>'
+        )
+
+    wave5a_rows: list[str] = []
+    for model_id in ranked_models:
+        w5 = wave5a_by_model[model_id]
+        pred_pct = min(100.0, max(0.0, w5.noise_ratio * 100.0))
+        data_pct = 100.0 - pred_pct if w5.total_variance > 0.0 else 0.0
+        noise_bar_html = (
+            '<div class="noise-bar" title="Blue: Data Noise | Amber: Prediction Noise">'
+            f'<span class="noise-data" style="width:{data_pct:.1f}%"></span>'
+            f'<span class="noise-pred" style="width:{pred_pct:.1f}%"></span>'
+            "</div>"
+        )
+        if w5.has_repair and w5.pass_at_1_repair is not None and w5.delta_repair is not None:
+            d_pp = w5.delta_repair * 100.0
+            d_sign = "+" if d_pp >= 0.0 else ""
+            repair_summary_html = (
+                f"{w5.pass_at_1_repair * 100.0:.1f}% ({d_sign}{d_pp:.1f}pp)"
+            )
+        else:
+            repair_summary_html = "—"
+
+        wave5a_rows.append(
+            "<tr>"
+            f'<td class="mono">{_esc(model_id)}</td>'
+            f"<td>{w5.trials_passed}/{w5.trials_total}</td>"
+            f"<td>[{w5.wilson_low * 100.0:.1f}%, {w5.wilson_high * 100.0:.1f}%]</td>"
+            f"<td>{w5.bayes_mean * 100.0:.1f}% "
+            f"[{w5.bayes_low * 100.0:.1f}%, {w5.bayes_high * 100.0:.1f}%]</td>"
+            f"<td>{w5.systemic_incompetence * 100.0:.1f}%</td>"
+            f"<td>{w5.aleatoric_flip_rate * 100.0:.1f}%</td>"
+            f"<td>Data: {w5.data_noise:.4f} | Pred: {w5.prediction_noise:.4f} "
+            f"({pred_pct:.1f}% pred){noise_bar_html}</td>"
+            f"<td>{repair_summary_html}</td>"
+            "</tr>"
+        )
+    if not wave5a_rows:
+        wave5a_rows.append(
+            '<tr><td colspan="8" class="empty">No Wave 5A statistical metrics available.</td></tr>'
         )
 
     trial_rows: list[str] = []
-    for resp, grade, track in unpacked_trials[:200]:
+    for item in trials[:200]:
+        resp, grade, track = _unpack_trial(item)
         status_cls = "status-pass" if grade.passed else "status-fail"
         status_txt = "PASS" if grade.passed else "FAIL"
+        if isinstance(item, TrialRecord) and item.repair_attempted:
+            lat_note = (
+                f"{item.repair_latency_ms:.1f} ms"
+                if item.repair_latency_ms is not None
+                else "—"
+            )
+            if item.repair_passed:
+                repair_cell = (
+                    f'<span class="status-pass">PASS</span> '
+                    f"({lat_note}, ${item.repair_cost_usd:.4f})"
+                )
+            else:
+                fail_note = _esc(item.repair_failure_reason or "failed")
+                repair_cell = (
+                    f'<span class="status-fail">FAIL</span> ({lat_note}): {fail_note}'
+                )
+        else:
+            repair_cell = "—"
+
         trial_rows.append(
             "<tr>"
             f'<td class="mono">{_esc(resp.task_id)}</td>'
@@ -362,6 +474,7 @@ def generate_html_dashboard(
             f"<td>{resp.trial_index}</td>"
             f"<td>{_esc(track or '—')}</td>"
             f'<td><span class="{status_cls}">{status_txt}</span></td>'
+            f"<td>{repair_cell}</td>"
             f"<td>{grade.score:.2f}</td>"
             f"<td>{resp.total_latency_ms:.1f} ms</td>"
             f"<td>{_esc(grade.reason)}</td>"
@@ -370,8 +483,14 @@ def generate_html_dashboard(
         )
     if not trial_rows:
         trial_rows.append(
-            '<tr><td colspan="9" class="empty">No individual trial records loaded.</td></tr>'
+            '<tr><td colspan="10" class="empty">No individual trial records loaded.</td></tr>'
         )
+
+    repair_btn_html = (
+        '<button type="button" class="toggle-btn" id="btn-metric-repair">pass@1_repair</button>'
+        if has_any_repair
+        else ""
+    )
 
     k = summary.trials_per_task
     title_suite = _esc(summary.suite_name or summary.run_id)
@@ -487,6 +606,18 @@ def generate_html_dashboard(
     .badge-muted {{ background: #f1f5f9; color: #64748b; }}
     .status-pass {{ color: #059669; font-weight: 700; }}
     .status-fail {{ color: #dc2626; font-weight: 700; }}
+    .noise-bar {{
+      display: flex;
+      height: 6px;
+      width: 100%;
+      min-width: 110px;
+      background: #e2e8f0;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 4px;
+    }}
+    .noise-data {{ background: #2563eb; display: block; height: 100%; }}
+    .noise-pred {{ background: #d97706; display: block; height: 100%; }}
     .empty {{ text-align: center; color: var(--muted); padding: 18px; }}
     .section-gap {{ margin-bottom: 20px; }}
   </style>
@@ -514,6 +645,7 @@ def generate_html_dashboard(
           <div class="toolbar">
             <button type="button" class="toggle-btn active" id="btn-metric-pow">pass^{k}</button>
             <button type="button" class="toggle-btn" id="btn-metric-at1">pass@1</button>
+            {repair_btn_html}
           </div>
         </div>
         <div id="pareto-container">{pareto_svg}</div>
@@ -538,6 +670,8 @@ def generate_html_dashboard(
               <th>Frontier</th>
               <th>pass@1</th>
               <th>pass^{k}</th>
+              <th>pass@1_repair</th>
+              <th>&Delta;_repair</th>
               <th>Latency p50</th>
               <th>Latency p95</th>
               <th>Avg TTFT</th>
@@ -547,6 +681,29 @@ def generate_html_dashboard(
           </thead>
           <tbody>
             {"".join(leaderboard_rows)}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card section-gap" id="wave5a-section">
+      <h2>Statistical, Bayesian, Stability &amp; Noise Analysis</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Model</th>
+              <th>Trials</th>
+              <th>Wilson 95% CI</th>
+              <th>Bayes@N (95% CrI)</th>
+              <th>Systemic Incompetence (I_sys)</th>
+              <th>Aleatoric Flip (U_flip)</th>
+              <th>Data vs. Prediction Noise</th>
+              <th>pass@1_repair (&Delta;_repair)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {"".join(wave5a_rows)}
           </tbody>
         </table>
       </div>
@@ -563,6 +720,7 @@ def generate_html_dashboard(
               <th>Trial</th>
               <th>Track</th>
               <th>Status</th>
+              <th>1-Turn Repair</th>
               <th>Score</th>
               <th>Latency</th>
               <th>Reason</th>
@@ -692,7 +850,7 @@ def generate_html_dashboard(
           svg.appendChild(svgEl("text", {{ x: (cx + 9).toFixed(1), y: (cy + 4).toFixed(1), "font-size": 11, fill: "#1e293b" }}, modelId));
         }});
 
-        var yLabel = metricKey === "pass_pow_k" ? ("Accuracy (pass^" + DATA.trials_per_task + ")") : "Accuracy (pass@1)";
+        var yLabel = metricKey === "pass_pow_k" ? ("Accuracy (pass^" + DATA.trials_per_task + ")") : (metricKey === "pass_at_1_repair" ? "Accuracy (pass@1_repair)" : "Accuracy (pass@1)");
         svg.appendChild(svgEl("text", {{ x: padL + plotW / 2, y: height - 12, "text-anchor": "middle", "font-size": 12, "font-weight": 600, fill: "#334155" }}, "Cost / 100 Runs (USD)"));
         svg.appendChild(svgEl("text", {{ x: 16, y: padT + plotH / 2, "text-anchor": "middle", transform: "rotate(-90 16 " + (padT + plotH / 2) + ")", "font-size": 12, "font-weight": 600, fill: "#334155" }}, yLabel));
         container.appendChild(svg);
@@ -759,28 +917,33 @@ def generate_html_dashboard(
         }});
 
         svg.appendChild(svgEl("line", {{ x1: padL, y1: height - padB, x2: width - padR, y2: height - padB, stroke: "#94a3b8", "stroke-width": 1.5 }}));
-        var yLabel = metricKey === "pass_pow_k" ? ("Track pass^" + DATA.trials_per_task) : "Track pass@1";
+        var yLabel = metricKey === "pass_pow_k" ? ("Track pass^" + DATA.trials_per_task) : (metricKey === "pass_at_1_repair" ? "Track pass@1_repair" : "Track pass@1");
         svg.appendChild(svgEl("text", {{ x: 16, y: padT + plotH / 2, "text-anchor": "middle", transform: "rotate(-90 16 " + (padT + plotH / 2) + ")", "font-size": 12, "font-weight": 600, fill: "#334155" }}, yLabel));
         container.appendChild(svg);
       }}
 
       var btnPow = document.getElementById("btn-metric-pow");
       var btnAt1 = document.getElementById("btn-metric-at1");
-      if (btnPow && btnAt1) {{
-        btnPow.addEventListener("click", function () {{
-          activeMetric = "pass_pow_k";
-          btnPow.classList.add("active");
-          btnAt1.classList.remove("active");
-          renderPareto(activeMetric);
-          renderTracks(activeMetric);
+      var btnRep = document.getElementById("btn-metric-repair");
+      function setActiveMetric(nextKey) {{
+        activeMetric = nextKey;
+        [btnPow, btnAt1, btnRep].forEach(function (b) {{
+          if (b) b.classList.remove("active");
         }});
-        btnAt1.addEventListener("click", function () {{
-          activeMetric = "pass_at_1";
-          btnAt1.classList.add("active");
-          btnPow.classList.remove("active");
-          renderPareto(activeMetric);
-          renderTracks(activeMetric);
-        }});
+        if (nextKey === "pass_pow_k" && btnPow) btnPow.classList.add("active");
+        if (nextKey === "pass_at_1" && btnAt1) btnAt1.classList.add("active");
+        if (nextKey === "pass_at_1_repair" && btnRep) btnRep.classList.add("active");
+        renderPareto(activeMetric);
+        renderTracks(activeMetric);
+      }}
+      if (btnPow) {{
+        btnPow.addEventListener("click", function () {{ setActiveMetric("pass_pow_k"); }});
+      }}
+      if (btnAt1) {{
+        btnAt1.addEventListener("click", function () {{ setActiveMetric("pass_at_1"); }});
+      }}
+      if (btnRep) {{
+        btnRep.addEventListener("click", function () {{ setActiveMetric("pass_at_1_repair"); }});
       }}
       renderPareto(activeMetric);
       renderTracks(activeMetric);

@@ -68,10 +68,23 @@ CREATE TABLE IF NOT EXISTS trials (
     grader_type TEXT NOT NULL,
     reason TEXT NOT NULL,
     execution_ms REAL NOT NULL,
+    repair_attempted INTEGER NOT NULL DEFAULT 0,
+    repair_passed INTEGER,
+    repair_latency_ms REAL,
+    repair_cost_usd REAL NOT NULL DEFAULT 0.0,
+    repair_failure_reason TEXT,
     PRIMARY KEY (run_id, task_id, model_id, trial_index),
     FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
 );
 """
+
+_TRIALS_REPAIR_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("repair_attempted", "INTEGER NOT NULL DEFAULT 0"),
+    ("repair_passed", "INTEGER"),
+    ("repair_latency_ms", "REAL"),
+    ("repair_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+    ("repair_failure_reason", "TEXT"),
+)
 
 _CREATE_TRIALS_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_trials_run_id ON trials(run_id);
@@ -143,8 +156,13 @@ INSERT INTO trials (
     score,
     grader_type,
     reason,
-    execution_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    execution_ms,
+    repair_attempted,
+    repair_passed,
+    repair_latency_ms,
+    repair_cost_usd,
+    repair_failure_reason
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(run_id, task_id, model_id, trial_index) DO UPDATE SET
     track = excluded.track,
     raw_text = excluded.raw_text,
@@ -160,7 +178,12 @@ ON CONFLICT(run_id, task_id, model_id, trial_index) DO UPDATE SET
     score = excluded.score,
     grader_type = excluded.grader_type,
     reason = excluded.reason,
-    execution_ms = excluded.execution_ms;
+    execution_ms = excluded.execution_ms,
+    repair_attempted = excluded.repair_attempted,
+    repair_passed = excluded.repair_passed,
+    repair_latency_ms = excluded.repair_latency_ms,
+    repair_cost_usd = excluded.repair_cost_usd,
+    repair_failure_reason = excluded.repair_failure_reason;
 """
 
 _SELECT_RUN_SQL = """
@@ -219,7 +242,12 @@ SELECT
     score,
     grader_type,
     reason,
-    execution_ms
+    execution_ms,
+    repair_attempted,
+    repair_passed,
+    repair_latency_ms,
+    repair_cost_usd,
+    repair_failure_reason
 FROM trials
 WHERE run_id = ?
 ORDER BY task_id ASC, model_id ASC, trial_index ASC;
@@ -293,6 +321,13 @@ class SQLiteRunStore:
             try:
                 conn.execute(_CREATE_RUNS_TABLE_SQL)
                 conn.execute(_CREATE_TRIALS_TABLE_SQL)
+                existing_cols = {
+                    str(row["name"])
+                    for row in conn.execute("PRAGMA table_info(trials);").fetchall()
+                }
+                for col_name, col_ddl in _TRIALS_REPAIR_MIGRATIONS:
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE trials ADD COLUMN {col_name} {col_ddl};")
                 conn.execute(_CREATE_TRIALS_INDEX_SQL)
                 conn.execute("COMMIT;")
                 self._initialized = True
@@ -349,8 +384,24 @@ class SQLiteRunStore:
         run_id: str,
         response: ModelResponse,
         grade: GradeResult,
+        *,
+        repair_attempted: bool = False,
+        repair_passed: bool | None = None,
+        repair_latency_ms: float | None = None,
+        repair_cost_usd: float = 0.0,
+        repair_failure_reason: str | None = None,
     ) -> None:
-        record = TrialRecord(run_id=run_id, track=grade.track, response=response, grade=grade)
+        record = TrialRecord(
+            run_id=run_id,
+            track=grade.track,
+            response=response,
+            grade=grade,
+            repair_attempted=repair_attempted,
+            repair_passed=repair_passed,
+            repair_latency_ms=repair_latency_ms,
+            repair_cost_usd=repair_cost_usd,
+            repair_failure_reason=repair_failure_reason,
+        )
         self._ensure_schema_sync()
         clean_run_id = redact_secrets(record.run_id)
         now_iso = datetime.now(UTC).isoformat()
@@ -387,6 +438,15 @@ class SQLiteRunStore:
             record.grade.grader_type,
             redact_secrets(record.grade.reason),
             record.grade.execution_ms,
+            1 if record.repair_attempted else 0,
+            (1 if record.repair_passed else 0) if record.repair_passed is not None else None,
+            record.repair_latency_ms,
+            record.repair_cost_usd,
+            (
+                redact_secrets(record.repair_failure_reason)
+                if record.repair_failure_reason is not None
+                else None
+            ),
         )
         with self._write_lock, self._conn_lock:
             conn = self._get_or_open_conn()
@@ -404,9 +464,25 @@ class SQLiteRunStore:
         run_id: str,
         response: ModelResponse,
         grade: GradeResult,
+        *,
+        repair_attempted: bool = False,
+        repair_passed: bool | None = None,
+        repair_latency_ms: float | None = None,
+        repair_cost_usd: float = 0.0,
+        repair_failure_reason: str | None = None,
     ) -> None:
         async with self._get_loop_write_lock():
-            await asyncio.to_thread(self._save_trial_sync, run_id, response, grade)
+            await asyncio.to_thread(
+                self._save_trial_sync,
+                run_id,
+                response,
+                grade,
+                repair_attempted=repair_attempted,
+                repair_passed=repair_passed,
+                repair_latency_ms=repair_latency_ms,
+                repair_cost_usd=repair_cost_usd,
+                repair_failure_reason=repair_failure_reason,
+            )
 
     @staticmethod
     def _row_to_summary(row: sqlite3.Row) -> RunSummary:
@@ -468,11 +544,29 @@ class SQLiteRunStore:
             reason=str(row["reason"]),
             execution_ms=float(row["execution_ms"]),
         )
+        repair_attempted_raw = row["repair_attempted"]
+        repair_passed_raw = row["repair_passed"]
+        repair_latency_raw = row["repair_latency_ms"]
+        repair_cost_raw = row["repair_cost_usd"]
+        repair_reason_raw = row["repair_failure_reason"]
         return TrialRecord(
             run_id=str(row["run_id"]),
             track=track_val,
             response=response,
             grade=grade,
+            repair_attempted=bool(int(repair_attempted_raw))
+            if repair_attempted_raw is not None
+            else False,
+            repair_passed=bool(int(repair_passed_raw))
+            if repair_passed_raw is not None
+            else None,
+            repair_latency_ms=float(repair_latency_raw)
+            if repair_latency_raw is not None
+            else None,
+            repair_cost_usd=float(repair_cost_raw) if repair_cost_raw is not None else 0.0,
+            repair_failure_reason=str(repair_reason_raw)
+            if repair_reason_raw is not None
+            else None,
         )
 
     def _get_run_sync(self, run_id: str) -> RunSummary | None:

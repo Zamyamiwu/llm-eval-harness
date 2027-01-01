@@ -58,6 +58,12 @@ class RunStoreProtocol(Protocol):
         run_id: str,
         response: ModelResponse,
         grade: GradeResult,
+        *,
+        repair_attempted: bool = False,
+        repair_passed: bool | None = None,
+        repair_latency_ms: float | None = None,
+        repair_cost_usd: float = 0.0,
+        repair_failure_reason: str | None = None,
     ) -> None: ...
 
     async def get_run(self, run_id: str) -> RunSummary | None: ...
